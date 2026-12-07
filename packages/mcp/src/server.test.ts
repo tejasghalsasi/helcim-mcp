@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { tools } from './tools.js';
+import { tools, redactSafe } from './tools.js';
 import { redact } from '@helcim-mcp/core';
+import { HelcimApiError } from '@helcim-mcp/core';
+import { toErrorResult } from './output.js';
 
 /**
  * MCP server tests.
@@ -158,5 +160,73 @@ describe('redaction in tool output', () => {
     const out = redact('invoice 28658838 created 2024-05-13 12:49:06');
     expect(out).toContain('28658838');
     expect(out).toContain('2024-05-13');
+  });
+});
+
+describe('redactSafe (tool output)', () => {
+  it('keeps numeric values intact so output stays valid JSON', () => {
+    // Regression: redacting the serialized JSON replaced 10-digit numbers
+    // with "<redacted-card-f6l4>", producing unparseable JSON.
+    const payload = {
+      customerId: 2488717,
+      phone: 4035551234,
+      transactionId: 1234567890,
+      amount: 100.99,
+      created: '2024-05-13 12:49:06',
+    };
+    const out = redactSafe(payload);
+    expect(() => JSON.parse(JSON.stringify(out))).not.toThrow();
+    expect(out).toEqual(payload);
+  });
+
+  it('still redacts secrets in string values, recursively', () => {
+    const out = redactSafe({
+      card: '4111111111111111',
+      nested: { f6l4: '5454545454', token: 'abc123def456ghi789jkl012mno345pqr678stu' },
+    });
+    expect(out).toEqual({
+      card: '<redacted-card>',
+      nested: { f6l4: '<redacted-card-f6l4>', token: '<redacted-token>' },
+    });
+  });
+
+  it('redacts numeric card data and sensitive object keys', () => {
+    const out = redactSafe({
+      cardNumber: 4111111111111111,
+      cardF6L4: 5454545454,
+      nested: [{ abc123def456ghi789jkl012mno345pqr678stu: 'safe' }],
+    });
+    expect(out).toEqual({
+      cardNumber: '<redacted-card>',
+      cardF6L4: '<redacted-card-f6l4>',
+      nested: [{ '<redacted-token>': 'safe' }],
+    });
+  });
+
+  it('fails closed when redacted keys collide', () => {
+    expect(() => redactSafe({ '4111111111111111': 'first', '5555555555554444': 'second' })).toThrow(
+      'object keys collide',
+    );
+  });
+
+  it('preserves plausible named millisecond timestamps but redacts card-length numbers', () => {
+    expect(redactSafe({ timestamp: 1700000000000, cardNumber: 4111111111111 })).toEqual({
+      timestamp: 1700000000000,
+      cardNumber: '<redacted-card>',
+    });
+  });
+});
+
+describe('tool error output', () => {
+  it('redacts secrets from Helcim error messages', () => {
+    const error = new HelcimApiError('request failed', {
+      code: 'BAD_REQUEST',
+      errors: ['card 4111111111111111', 'token abc123def456ghi789jkl012mno345pqr678stu'],
+    });
+    const result = toErrorResult(error);
+    const text = result.content[0]!.text;
+    expect(text).not.toContain('4111111111111111');
+    expect(text).not.toContain('abc123def456ghi789jkl012mno345pqr678stu');
+    expect(JSON.parse(text).messages).toEqual(['card <redacted-card>', 'token <redacted-token>']);
   });
 });

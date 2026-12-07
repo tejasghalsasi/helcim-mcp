@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { redact } from '@helcim-mcp/core';
 import type {
   ListCustomersQuery,
   ListInvoicesQuery,
@@ -290,3 +291,46 @@ export type {
   ListPaymentPlansQuery,
   ListSubscriptionsQuery,
 };
+
+/* ------------------------------------------------------------------ */
+/* Tool output redaction                                               */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Deep-redacts sensitive values (tokens, card numbers) in tool output.
+ *
+ * Preserve ordinary numeric IDs while redacting card-length numbers and numeric
+ * F6L4 values. Keys are redacted too; reject collisions rather than silently
+ * losing data when two keys redact to the same value.
+ */
+export function redactSafe(data: unknown, key = ''): unknown {
+  if (typeof data === 'string') return redact(data);
+  if (typeof data === 'number') {
+    const digits = String(data);
+    // A named millisecond timestamp in a plausible range is not a card number.
+    if (
+      /^(timestamp|createdTimestamp|updatedTimestamp)$/i.test(key) &&
+      data >= 946684800000 &&
+      data <= 4102444800000 &&
+      Number.isInteger(data)
+    ) {
+      return data;
+    }
+    if (/^\d{13,19}$/.test(digits)) return '<redacted-card>';
+    if (/f6l4/i.test(key) && /^\d{10}$/.test(digits)) return '<redacted-card-f6l4>';
+    return data;
+  }
+  if (Array.isArray(data)) return data.map((value) => redactSafe(value));
+  if (data && typeof data === 'object') {
+    const result: Record<string, unknown> = Object.create(null);
+    for (const [name, value] of Object.entries(data)) {
+      const safeName = redact(name);
+      if (Object.hasOwn(result, safeName)) {
+        throw new Error('Cannot safely redact tool output: object keys collide');
+      }
+      result[safeName] = redactSafe(value, name);
+    }
+    return result;
+  }
+  return data;
+}
